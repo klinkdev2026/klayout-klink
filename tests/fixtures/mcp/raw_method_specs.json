@@ -1752,6 +1752,103 @@
     ]
   },
   {
+    "name": "shape.resize_boxes",
+    "description": "Resize existing axis-aligned boxes in ONE cell and layer without delete+redraw. Match each original_bbox_dbu exactly, not by overlap. Each edit specifies new_bbox_dbu and expected_count (default 1). All targets are validated before mutation. dry_run previews the changes. A successful batch is one undo step. Coordinates are integer DBU in the owning cell's local coordinate system. Editing a shared cell affects all its instances. Does not perform DRC or connectivity verification.",
+    "params": {
+      "type": "object",
+      "required": [
+        "cell",
+        "edits"
+      ],
+      "properties": {
+        "cell": {
+          "description": "Cell name or index"
+        },
+        "layer_index": {
+          "type": "integer"
+        },
+        "layer": {
+          "type": "integer"
+        },
+        "datatype": {
+          "type": "integer",
+          "default": 0
+        },
+        "edits": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5000,
+          "items": {
+            "type": "object",
+            "required": [
+              "original_bbox_dbu",
+              "new_bbox_dbu"
+            ],
+            "properties": {
+              "original_bbox_dbu": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 4,
+                "maxItems": 4
+              },
+              "new_bbox_dbu": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "minItems": 4,
+                "maxItems": 4
+              },
+              "expected_count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5000,
+                "default": 1
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "dry_run": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "cell": {
+          "type": "string"
+        },
+        "layer_index": {
+          "type": "integer"
+        },
+        "matched": {
+          "type": "integer"
+        },
+        "resized": {
+          "type": "integer"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "edits": {
+          "type": "array"
+        }
+      }
+    },
+    "mutates": true,
+    "tags": [
+      "shape",
+      "write",
+      "batch"
+    ]
+  },
+  {
     "name": "shape.query",
     "description": "Read shapes from ONE cell (no recursion) as JSON. Strongly recommended: narrow with 'layers' and 'bbox_dbu', and respect pagination via 'limit' (default 500, max 5000). Coordinates are in database units (dbu); multiply by layout dbu (from layout.info) to get microns. The 'truncated' flag means more shapes matched than 'limit' - call again with a tighter bbox.",
     "params": {
