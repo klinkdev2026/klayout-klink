@@ -439,3 +439,264 @@ def pcell_convert_to_static(params, ctx):
     return {"static_cell": ly.cell(new_idx).name,
             "retargeted_instances": retargeted,
             "variant_deleted": deleted}
+
+
+# ----------------------------------------------------------------------
+# Exact, batch box resizing
+# ----------------------------------------------------------------------
+
+def _strict_resize_box(value, field):
+    if (
+        not isinstance(value, list)
+        or len(value) != 4
+        or any(type(v) is not int for v in value)
+    ):
+        raise RpcError(
+            ErrorCode.BAD_PARAMS,
+            f"{field} must contain four integer DBU coordinates",
+        )
+
+    left, bottom, right, top = value
+
+    if left >= right or bottom >= top:
+        raise RpcError(
+            ErrorCode.BAD_PARAMS,
+            f"{field} must have positive width and height",
+        )
+
+    box = pya.Box(left, bottom, right, top)
+
+    if [box.left, box.bottom, box.right, box.top] != value:
+        raise RpcError(
+            ErrorCode.BAD_PARAMS,
+            f"{field} coordinates cannot be represented exactly",
+        )
+
+    return box
+
+
+@method(
+    "shape.resize_boxes",
+    description=(
+        "Resize existing axis-aligned boxes in ONE cell and layer "
+        "without delete+redraw. Match each original_bbox_dbu "
+        "exactly, not by overlap. Each edit specifies new_bbox_dbu "
+        "and expected_count (default 1). All targets are validated "
+        "before mutation. dry_run previews the changes. "
+        "A successful batch is one undo step. Coordinates are "
+        "integer DBU in the owning cell's local coordinate system. "
+        "Editing a shared cell affects all its instances. "
+        "Does not perform DRC or connectivity verification."
+    ),
+    params_schema={
+        "type": "object",
+        "required": ["cell", "edits"],
+        "properties": {
+            "cell": {
+                "description": "Cell name or index"
+            },
+            "layer_index": {"type": "integer"},
+            "layer": {"type": "integer"},
+            "datatype": {
+                "type": "integer",
+                "default": 0
+            },
+            "edits": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5000,
+                "items": {
+                    "type": "object",
+                    "required": [
+                        "original_bbox_dbu",
+                        "new_bbox_dbu"
+                    ],
+                    "properties": {
+                        "original_bbox_dbu": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "minItems": 4,
+                            "maxItems": 4
+                        },
+                        "new_bbox_dbu": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "minItems": 4,
+                            "maxItems": 4
+                        },
+                        "expected_count": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 5000,
+                            "default": 1
+                        }
+                    },
+                    "additionalProperties": False
+                }
+            },
+            "dry_run": {
+                "type": "boolean",
+                "default": False
+            }
+        },
+        "additionalProperties": False
+    },
+    returns_schema={
+        "type": "object",
+        "properties": {
+            "cell": {"type": "string"},
+            "layer_index": {"type": "integer"},
+            "matched": {"type": "integer"},
+            "resized": {"type": "integer"},
+            "dry_run": {"type": "boolean"},
+            "edits": {"type": "array"}
+        }
+    },
+    mutates=True,
+    tags=["shape", "write", "batch"],
+)
+def shape_resize_boxes(params, ctx):
+    from .shape_m import _resolve_target_layer_idx
+
+    view, _, ly = _active_layout()
+    cell = _resolve_cell(ly, params["cell"])
+
+    if ("layer_index" in params) == ("layer" in params):
+        raise RpcError(
+            ErrorCode.BAD_PARAMS,
+            "provide exactly one of layer_index or layer"
+        )
+
+    layer_idx = _resolve_target_layer_idx(ly, params)
+
+    edits = params.get("edits")
+
+    if not isinstance(edits, list) or not 1 <= len(edits) <= 5000:
+        raise RpcError(
+            ErrorCode.BAD_PARAMS,
+            "edits must contain 1..5000 entries"
+        )
+
+    dry_run = params.get("dry_run", False)
+
+    if type(dry_run) is not bool:
+        raise RpcError(
+            ErrorCode.BAD_PARAMS,
+            "dry_run must be boolean"
+        )
+
+    shapes = cell.shapes(layer_idx)
+
+    plan = []
+    report = []
+    seen = set()
+    total = 0
+
+    # Validate every target before opening a transaction.
+    for i, item in enumerate(edits):
+        if not isinstance(item, dict):
+            raise RpcError(
+                ErrorCode.BAD_PARAMS,
+                f"edits[{i}] must be an object"
+            )
+
+        old_box = _strict_resize_box(
+            item.get("original_bbox_dbu"),
+            f"edits[{i}].original_bbox_dbu"
+        )
+
+        new_box = _strict_resize_box(
+            item.get("new_bbox_dbu"),
+            f"edits[{i}].new_bbox_dbu"
+        )
+
+        key = tuple(item["original_bbox_dbu"])
+
+        if key in seen:
+            raise RpcError(
+                ErrorCode.BAD_PARAMS,
+                f"edits[{i}]: repeated original bbox"
+            )
+
+        seen.add(key)
+
+        if old_box == new_box:
+            raise RpcError(
+                ErrorCode.BAD_PARAMS,
+                f"edits[{i}]: geometry is unchanged"
+            )
+
+        expected = item.get("expected_count", 1)
+
+        if type(expected) is not int or not 1 <= expected <= 5000:
+            raise RpcError(
+                ErrorCode.BAD_PARAMS,
+                f"edits[{i}]: invalid expected_count"
+            )
+
+        refs = []
+
+        for shape in shapes.each_touching(old_box):
+            if shape.is_box() and shape.box == old_box:
+                refs.append(shape)
+
+                if len(refs) > expected:
+                    raise RpcError(
+                        ErrorCode.BAD_PARAMS,
+                        f"edits[{i}]: more than {expected} exact matches",
+                        hint="Inspect duplicate boxes with shape.query"
+                    )
+
+        if len(refs) != expected:
+            raise RpcError(
+                ErrorCode.NOT_FOUND,
+                f"edits[{i}]: expected {expected} exact matches, "
+                f"found {len(refs)}",
+                hint="Refresh the target geometry with shape.query"
+            )
+
+        total += len(refs)
+
+        if total > 5000:
+            raise RpcError(
+                ErrorCode.BAD_PARAMS,
+                "batch exceeds 5000 matched boxes"
+            )
+
+        plan.append((refs, old_box, new_box))
+
+        report.append({
+            "original_bbox_dbu": item["original_bbox_dbu"],
+            "new_bbox_dbu": item["new_bbox_dbu"],
+            "matched": len(refs)
+        })
+
+    if not dry_run:
+        with auto_txn(
+            view,
+            f"klink: resize {total} boxes in {cell.name}"
+        ):
+            for refs, old_box, new_box in plan:
+                for shape in refs:
+                    if not shape.is_box() or shape.box != old_box:
+                        raise RpcError(
+                            ErrorCode.BAD_PARAMS,
+                            "Target geometry changed before resize"
+                        )
+
+                    shape.box = new_box
+
+                    if not shape.is_box() or shape.box != new_box:
+                        raise RpcError(
+                            ErrorCode.INTERNAL,
+                            "Box resize postcondition failed"
+                        )
+
+    return {
+        "cell": cell.name,
+        "layer_index": layer_idx,
+        "matched": total,
+        "resized": 0 if dry_run else total,
+        "dry_run": dry_run,
+        "edits": report
+    }
